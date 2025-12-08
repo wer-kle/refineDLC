@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Trajectory plotting utilities for DeepLabCut single-row-header CSVs. 
+Trajectory plotting utilities for DeepLabCut single-row-header CSVs.
 
 This CLI reads DeepLabCut CSV files with columns named: <bodypart>_x, <bodypart>_y, <bodypart>_likelihood
 and produces:
@@ -61,60 +61,6 @@ LABEL_FONTSIZE = 14
 TICK_FONTSIZE = 12
 TITLE_FONTSIZE = 16
 LINEWIDTH = 2.0
-
-def parse_arguments() -> argparse.Namespace:
-parser = argparse.ArgumentParser(
-description=(
-"Generate displacement-over-time and/or 2D XY trajectory plots for specified bodyparts "
-"from DeepLabCut single-row-header CSV files."
-)
-)
-
-```
-# Input source: either a single file or a directory (required: exactly one)
-group_input = parser.add_mutually_exclusive_group(required=True)
-group_input.add_argument(
-    "--input",
-    help="Path to a single DLC CSV file.",
-)
-group_input.add_argument(
-    "--input-dir",
-    help="Path to a directory containing DLC CSV files.",
-)
-
-parser.add_argument(
-    "--bodyparts",
-    required=True,
-    help=(
-        "Comma-separated bodypart names exactly as they appear before the "
-        "'_x'/'_y' suffixes, or 'all' to plot all bodyparts inferred from "
-        "*_x/*_y columns."
-    ),
-)
-
-parser.add_argument(
-    "--color",
-    default="blue",
-    help="Matplotlib color name or hex code for lines (default: 'blue').",
-)
-parser.add_argument(
-    "--plot-displacement",
-    action="store_true",
-    help="Generate only displacement plots (displacement over time).",
-)
-parser.add_argument(
-    "--plot-trajectory",
-    action="store_true",
-    help="Generate only 2D XY trajectory plots.",
-)
-parser.add_argument(
-    "--output-dir",
-    required=True,
-    help="Directory where plots will be saved (created if missing).",
-)
-
-return parser.parse_args()
-```
 
 def load_dlc_data(csv_path: str) -> pd.DataFrame:
 """Load a DLC CSV with a single-row header. Expect <bodypart>_x, <bodypart>_y, <bodypart>_likelihood."""
@@ -231,10 +177,60 @@ for bp in bps_to_use:
 ```
 
 def main() -> None:
-args = parse_arguments()
-os.makedirs(args.output_dir, exist_ok=True)
+# ---- Argument parsing (no separate parse_arguments() to avoid indentation issues) ----
+parser = argparse.ArgumentParser(
+description=(
+"Generate displacement-over-time and/or 2D XY trajectory plots for specified bodyparts "
+"from DeepLabCut single-row-header CSV files."
+)
+)
 
 ```
+group_input = parser.add_mutually_exclusive_group(required=True)
+group_input.add_argument(
+    "--input",
+    help="Path to a single DLC CSV file.",
+)
+group_input.add_argument(
+    "--input-dir",
+    help="Path to a directory containing DLC CSV files.",
+)
+
+parser.add_argument(
+    "--bodyparts",
+    required=True,
+    help=(
+        "Comma-separated bodypart names exactly as they appear before the "
+        "'_x'/'_y' suffixes, or 'all' to plot all bodyparts inferred from "
+        "*_x/*_y columns."
+    ),
+)
+
+parser.add_argument(
+    "--color",
+    default="blue",
+    help="Matplotlib color name or hex code for lines (default: 'blue').",
+)
+parser.add_argument(
+    "--plot-displacement",
+    action="store_true",
+    help="Generate only displacement plots (displacement over time).",
+)
+parser.add_argument(
+    "--plot-trajectory",
+    action="store_true",
+    help="Generate only 2D XY trajectory plots.",
+)
+parser.add_argument(
+    "--output-dir",
+    required=True,
+    help="Directory where plots will be saved (created if missing).",
+)
+
+args = parser.parse_args()
+
+os.makedirs(args.output_dir, exist_ok=True)
+
 # Decide which plots to make:
 # - If neither flag is given, make both.
 # - If one is given, make only that one.
@@ -254,8 +250,8 @@ else:
         print(f"No CSV files found in: {args.input_dir}")
         return
 
-# Interpret --bodyparts argument:
-# - "all" (case-insensitive) -> infer per file
+# Interpret --bodyparts:
+# - "all" (case-insensitive) -> infer per file (bodyparts=None)
 # - otherwise: split by comma
 bp_arg = args.bodyparts.strip()
 if bp_arg.lower() == "all":
