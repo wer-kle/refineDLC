@@ -21,13 +21,14 @@ Path to a single DLC CSV file.
 --input-dir DIR
 Path to a directory containing DLC CSV files (all *.csv will be used).
 
-Other arguments:
---bodyparts B1,B2,...
+Other required argument:
+--bodyparts B1,B2,... | all
 Comma-separated bodypart names exactly as they appear before the
 '_x'/'_y' suffixes.
-If NOT provided, all bodyparts found in the CSV (inferred from
-*_x / *_y columns) will be plotted.
+If set to 'all' (case-insensitive), all bodyparts inferred from *_x/*_y
+columns in each file will be plotted.
 
+Optional arguments:
 --color COLOR
 Matplotlib color name or hex code for lines. Default: 'blue'.
 
@@ -83,11 +84,11 @@ group_input.add_argument(
 
 parser.add_argument(
     "--bodyparts",
-    required=False,
+    required=True,
     help=(
         "Comma-separated bodypart names exactly as they appear before the "
-        "'_x'/'_y' suffixes. If omitted, all bodyparts inferred from *_x/*_y "
-        "columns will be plotted."
+        "'_x'/'_y' suffixes, or 'all' to plot all bodyparts inferred from "
+        "*_x/*_y columns."
     ),
 )
 
@@ -195,13 +196,13 @@ df = load_dlc_data(csv_path)
 base = os.path.splitext(os.path.basename(csv_path))[0]
 
 ```
-# If no bodyparts were provided, infer them from the columns
+# If bodyparts is None, infer them from the columns (*_x / *_y)
 if bodyparts is None:
     inferred = infer_bodyparts_from_columns(df)
     if not inferred:
         print(f"[{base}] No bodyparts inferred from columns; skipping file.")
         return
-    print(f"[{base}] No --bodyparts provided; inferred bodyparts: {', '.join(inferred)}")
+    print(f"[{base}] Using all inferred bodyparts: {', '.join(inferred)}")
     bps_to_use = inferred
 else:
     bps_to_use = bodyparts
@@ -253,13 +254,16 @@ else:
         print(f"No CSV files found in: {args.input_dir}")
         return
 
-# Parse bodyparts if provided; otherwise use None and infer per file
-if args.bodyparts:
-    bodyparts = [bp.strip() for bp in args.bodyparts.split(",") if bp.strip()]
+# Interpret --bodyparts argument:
+# - "all" (case-insensitive) -> infer per file
+# - otherwise: split by comma
+bp_arg = args.bodyparts.strip()
+if bp_arg.lower() == "all":
+    bodyparts: Optional[List[str]] = None
+else:
+    bodyparts = [bp.strip() for bp in bp_arg.split(",") if bp.strip()]
     if not bodyparts:
         raise ValueError("No valid bodyparts found after parsing --bodyparts.")
-else:
-    bodyparts = None
 
 # Process each CSV file
 for csv_path in csv_files:
