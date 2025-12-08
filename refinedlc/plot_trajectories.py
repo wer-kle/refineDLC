@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Trajectory plotting utilities for DeepLabCut single-row-header CSVs.
+Trajectory plotting utilities for DeepLabCut single-row-header CSVs. 
 
 This CLI reads DeepLabCut CSV files with columns named: <bodypart>_x, <bodypart>_y, <bodypart>_likelihood
 and produces:
