@@ -7,6 +7,7 @@ The tool can overlay multiple bodyparts in a single figure or emit one figure pe
 """
 import argparse
 import os
+import sys
 from typing import List, Dict
 
 import numpy as np
@@ -32,14 +33,19 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--min-likelihood", type=float, default=None,
                    help="If provided, frames with likelihood < threshold for a bodypart are masked before differencing.")
     p.add_argument("--moving-average", type=int, default=0,
-                   help="Optional moving-average window size (in frames) applied to displacement time series.")
+                   help="Trailing mean over complete windows of this many frames (0 disables smoothing).")
     p.add_argument("--per-bodypart", action="store_true",
                    help="Emit one PNG per bodypart instead of an overlay figure.")
     p.add_argument("--cumulative", action="store_true",
-                   help="Additionally plot cumulative displacement (integral) for each series.")
+                   help="Plot the cumulative sum of observed displacements in pixels, before smoothing.")
     p.add_argument("--color-cycle", default=None,
-                   help="Optional comma-separated list of matplotlib colors to cycle for bodyparts (overlay mode)." )
-    return p.parse_args()
+                   help="Optional comma-separated list of matplotlib colors to cycle for bodyparts (overlay mode).")
+    args = p.parse_args()
+    if args.moving_average < 0:
+        p.error("--moving-average must be nonnegative")
+    if args.min_likelihood is not None and not 0 <= args.min_likelihood <= 1:
+        p.error("--min-likelihood must be between 0 and 1")
+    return args
 
 
 def _series_displacement(x: np.ndarray, y: np.ndarray) -> np.ndarray:
@@ -51,11 +57,9 @@ def _series_displacement(x: np.ndarray, y: np.ndarray) -> np.ndarray:
 def _moving_average(a: np.ndarray, k: int) -> np.ndarray:
     if k <= 1:
         return a
-    k = int(k)
-    if k < 1 or k > len(a):
-        return a
-    cumsum = np.cumsum(np.insert(a, 0, 0.0))
-    return (cumsum[k:] - cumsum[:-k]) / k
+    # Keep the end frame of each window aligned with the original time series.
+    # Missing displacements affect only the windows that contain them.
+    return pd.Series(a).rolling(k).mean().to_numpy()
 
 
 def compute_displacements(df: pd.DataFrame, bodyparts: List[str], min_likelihood: float | None) -> Dict[str, np.ndarray]:
@@ -67,9 +71,9 @@ def compute_displacements(df: pd.DataFrame, bodyparts: List[str], min_likelihood
         x = df[x_col].to_numpy(dtype=float)
         y = df[y_col].to_numpy(dtype=float)
         if min_likelihood is not None and l_col in df.columns:
-            l = df[l_col].to_numpy(dtype=float)
-            low = l < float(min_likelihood)
-            x = x.copy(); y = y.copy()
+            low = df[l_col].to_numpy(dtype=float) < min_likelihood
+            x = x.copy()
+            y = y.copy()
             x[low] = np.nan
             y[low] = np.nan
         disp = _series_displacement(x, y)
@@ -77,41 +81,47 @@ def compute_displacements(df: pd.DataFrame, bodyparts: List[str], min_likelihood
     return out
 
 
+def _plot(displacements, out_path, title, moving_average, cumulative, color_cycle=None):
+    colors = [c.strip() for c in color_cycle or [] if c.strip()]
+    fig, ax = plt.subplots()
+    try:
+        total_ax = ax.twinx() if cumulative else None
+        lines = []
+        for i, (bp, disp) in enumerate(displacements.items()):
+            frames = np.arange(1, len(disp) + 1)
+            series = _moving_average(disp, moving_average)
+            color = colors[i % len(colors)] if colors else None
+            line, = ax.plot(frames, series, linewidth=LINEWIDTH, label=bp, color=color)
+            lines.append(line)
+            if cumulative:
+                # Sum only measured steps. Leave a visible break at missing frames.
+                total = pd.Series(disp).cumsum()
+                lines.extend(total_ax.plot(frames, total, linewidth=LINEWIDTH, linestyle=":",
+                                           label=f"{bp} (cumulative)", color=line.get_color()))
+
+        ax.set_xlabel("Frame", fontsize=LABEL_FONTSIZE)
+        ax.set_ylabel("Displacement (pixels/frame)", fontsize=LABEL_FONTSIZE)
+        ax.tick_params(labelsize=TICK_FONTSIZE)
+        if cumulative:
+            total_ax.set_ylabel("Cumulative displacement (pixels)", fontsize=LABEL_FONTSIZE)
+            total_ax.tick_params(labelsize=TICK_FONTSIZE)
+        if moving_average > 1:
+            title += f" [MA={moving_average}]"
+        ax.set_title(f"Displacement — {title}", fontsize=TITLE_FONTSIZE)
+        # The main axis cannot detect overlaps with lines on the second axis.
+        fig.legend(handles=lines, loc="upper center", bbox_to_anchor=(0.5, 0),
+                   ncol=min(2, len(lines)), fontsize=TICK_FONTSIZE, frameon=False)
+        fig.tight_layout()
+        fig.savefig(out_path, dpi=200, bbox_inches="tight")
+    finally:
+        plt.close(fig)
+
+
 def plot_overlay(displacements: Dict[str, np.ndarray], base_name: str, out_dir: str,
                  moving_average: int = 0, cumulative: bool = False,
                  color_cycle: List[str] | None = None) -> str:
-    plt.figure()
-    colors = None
-    if color_cycle:
-        colors = [c.strip() for c in color_cycle if c.strip()]
-    for i, (bp, disp) in enumerate(displacements.items()):
-        series = disp
-        if moving_average and moving_average > 1:
-            series = _moving_average(series, moving_average)
-        x = np.arange(1, len(series) + 1)
-        kw = {}
-        if colors:
-            kw["color"] = colors[i % len(colors)]
-        plt.plot(x, series, linewidth=LINEWIDTH, label=bp, **kw)
-        if cumulative:
-            cum = np.nancumsum(series)
-            plt.plot(x, cum, linewidth=LINEWIDTH, linestyle=":", label=f"{bp} (cumulative)", **kw)
-    plt.xlabel("Frame", fontsize=LABEL_FONTSIZE)
-    plt.ylabel("Displacement (pixels/frame)", fontsize=LABEL_FONTSIZE)
-    ttl_extra = []
-    if moving_average and moving_average > 1:
-        ttl_extra.append(f"MA={moving_average}")
-    if cumulative:
-        ttl_extra.append("cum")
-    extra = (" [" + ", ".join(ttl_extra) + "]") if ttl_extra else ""
-    plt.title(f"Displacement — overlay{extra}", fontsize=TITLE_FONTSIZE)
-    plt.xticks(fontsize=TICK_FONTSIZE)
-    plt.yticks(fontsize=TICK_FONTSIZE)
-    plt.legend(fontsize=TICK_FONTSIZE)
-    plt.tight_layout()
     out_path = os.path.join(out_dir, f"{base_name}_displacement_overlay.png")
-    plt.savefig(out_path, dpi=200)
-    plt.close()
+    _plot(displacements, out_path, "overlay", moving_average, cumulative, color_cycle)
     return out_path
 
 
@@ -119,52 +129,36 @@ def plot_per_bodypart(displacements: Dict[str, np.ndarray], base_name: str, out_
                       moving_average: int = 0, cumulative: bool = False) -> list[str]:
     out_paths: list[str] = []
     for bp, disp in displacements.items():
-        series = disp
-        if moving_average and moving_average > 1:
-            series = _moving_average(series, moving_average)
-        x = np.arange(1, len(series) + 1)
-        plt.figure()
-        plt.plot(x, series, linewidth=LINEWIDTH, label=bp)
-        if cumulative:
-            cum = np.nancumsum(series)
-            plt.plot(x, cum, linewidth=LINEWIDTH, linestyle=":", label=f"{bp} (cumulative)")
-        plt.xlabel("Frame", fontsize=LABEL_FONTSIZE)
-        plt.ylabel("Displacement (pixels/frame)", fontsize=LABEL_FONTSIZE)
-        ttl_extra = []
-        if moving_average and moving_average > 1:
-            ttl_extra.append(f"MA={moving_average}")
-        if cumulative:
-            ttl_extra.append("cum")
-        extra = (" [" + ", ".join(ttl_extra) + "]") if ttl_extra else ""
-        plt.title(f"Displacement — {bp}{extra}", fontsize=TITLE_FONTSIZE)
-        plt.xticks(fontsize=TICK_FONTSIZE)
-        plt.yticks(fontsize=TICK_FONTSIZE)
-        plt.legend(fontsize=TICK_FONTSIZE)
-        plt.tight_layout()
-        out_path = os.path.join(out_dir, f"{base_name}_{bp}_displacement.png")
-        plt.savefig(out_path, dpi=200)
-        plt.close()
+        safe_name = bp.replace("/", "_").replace("\\", "_")
+        out_path = os.path.join(out_dir, f"{base_name}_{safe_name}_displacement.png")
+        _plot({bp: disp}, out_path, bp, moving_average, cumulative)
         out_paths.append(out_path)
     return out_paths
 
 
 def main() -> None:
     args = parse_args()
-    os.makedirs(args.output_dir, exist_ok=True)
     bodyparts = [b.strip() for b in args.bodyparts.split(",") if b.strip()]
+    if not bodyparts:
+        raise SystemExit("--bodyparts requires at least one name")
     if args.input:
         files = [args.input]
     else:
-        files = [os.path.join(args.input_dir, f) for f in os.listdir(args.input_dir) if f.lower().endswith(".csv")]
+        if not os.path.isdir(args.input_dir):
+            raise SystemExit(f"Input directory not found: {args.input_dir}")
+        files = sorted(os.path.join(args.input_dir, f) for f in os.listdir(args.input_dir)
+                       if f.lower().endswith(".csv"))
         if not files:
-            print(f"No CSV files found in: {args.input_dir}")
-            return
+            raise SystemExit(f"No CSV files found in: {args.input_dir}")
+    os.makedirs(args.output_dir, exist_ok=True)
+    failed = False
     for csv_path in files:
-        if not os.path.isfile(csv_path):
-            print(f"Skipping non-file: {csv_path}")
-            continue
         try:
             df = pd.read_csv(csv_path)
+            if len(df) < 2:
+                raise ValueError("Displacement requires at least two frames")
+            if args.moving_average > len(df) - 1:
+                raise ValueError("--moving-average exceeds the number of displacements")
             displacements = compute_displacements(df, bodyparts, args.min_likelihood)
             base = os.path.splitext(os.path.basename(csv_path))[0]
             if args.per_bodypart:
@@ -179,7 +173,10 @@ def main() -> None:
                                     color_cycle=colors)
                 print(f"Saved: {outp}")
         except Exception as e:
-            print(f"Error processing '{csv_path}': {e}")
+            print(f"Error processing '{csv_path}': {e}", file=sys.stderr)
+            failed = True
+    if failed:
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":
