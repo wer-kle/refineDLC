@@ -53,18 +53,25 @@ Usage examples:
 
 import argparse
 import logging
-import os
-import glob
+from numbers import Real
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
 
-# For skew-adjusted IQR (medcouple)
-try:
-    from statsmodels.stats.stattools import medcouple
-except ImportError:
-    raise ImportError("statsmodels is required for 'adj_iqr' mode. Install via 'pip install statsmodels'.")
+
+def _validate_cutoff(mode, threshold, mad_threshold, iqr_multiplier, std_threshold, percentile):
+    cutoffs = {
+        'threshold': threshold, 'mad': mad_threshold, 'iqr': iqr_multiplier,
+        'adj_iqr': iqr_multiplier, 'std': std_threshold, 'percentile': percentile,
+    }
+    if mode not in cutoffs:
+        raise ValueError(f"Unknown filter mode '{mode}'")
+    value = cutoffs[mode]
+    if value is None or not np.isfinite(value) or value < 0:
+        raise ValueError(f"{mode} requires a finite, non-negative cutoff")
+    if mode == 'percentile' and value > 100:
+        raise ValueError("Percentile must be between 0 and 100")
 
 
 def detect_outliers(diff_full: np.ndarray,
@@ -76,7 +83,7 @@ def detect_outliers(diff_full: np.ndarray,
                     skew_adjust: bool = False) -> np.ndarray:
     """
     Return boolean mask for outliers in diff_full array (length = n_frames).
-    Assumes diff_full already has length = n_frames (first entry = 0).
+    Missing displacements, including the first frame, are represented by NaN.
     Modes:
       - 'mad': modified Z-score > mad_threshold
       - 'iqr': classical IQR fences: [Q1 - m*IQR, Q3 + m*IQR]
@@ -86,6 +93,9 @@ def detect_outliers(diff_full: np.ndarray,
     """
     # Only consider non-NaN values when computing medians, quartiles, etc.
     diff_valid = diff_full[~np.isnan(diff_full)]
+    # No distribution-based rule can distinguish a lone displacement.
+    if diff_valid.size < 2:
+        return np.zeros(diff_full.shape, dtype=bool)
 
     if stat_method == 'mad':
         med = np.median(diff_valid)
@@ -111,6 +121,8 @@ def detect_outliers(diff_full: np.ndarray,
         return (diff_full < lower) | (diff_full > upper)
 
     elif stat_method == 'adj_iqr':
+        from statsmodels.stats.stattools import medcouple
+
         q1, q3 = np.nanpercentile(diff_full, [25, 75])
         iqr = q3 - q1
 
@@ -151,12 +163,12 @@ def detect_outliers(diff_full: np.ndarray,
 
 def position_filter(infile: str,
                     outfile: str,
-                    method: str,
-                    mode: str,
+                    method: str = 'euclidean',
+                    mode: str | float = 'threshold',
                     threshold: float = None,
-                    mad_threshold: float = None,
-                    iqr_multiplier: float = None,
-                    std_threshold: float = None,
+                    mad_threshold: float = 3.5,
+                    iqr_multiplier: float = 1.5,
+                    std_threshold: float = 3.0,
                     percentile: float = None,
                     log_transform: bool = False):
     """
@@ -171,8 +183,14 @@ def position_filter(infile: str,
     percentile: float between 0 and 100 for percentile trimming
     log_transform: whether to apply log(diffs + δ) before robust detection
     """
+    # Earlier versions took a numeric threshold as the fourth positional argument.
+    if isinstance(mode, Real):
+        if threshold is not None:
+            raise ValueError("Threshold specified twice")
+        threshold, mode = mode, 'threshold'
+    _validate_cutoff(mode, threshold, mad_threshold, iqr_multiplier, std_threshold, percentile)
     logging.info(f"Loading data: {infile}")
-    df = pd.read_csv(infile)
+    df = pd.read_csv(infile, dtype={'frame': str})
     # Identify all tracked parts (columns ending with '_x' and '_y')
     parts = {col.rsplit('_', 1)[0] for col in df.columns if col.endswith('_x')}
 
@@ -185,20 +203,19 @@ def position_filter(infile: str,
         x = df[xcol].to_numpy(dtype=float)
         y = df[ycol].to_numpy(dtype=float)
 
-        # Compute per-frame diffs according to chosen metric
+        # There is no displacement into the first frame. A synthetic zero
+        # would distort the fitted cutoffs and can flag the first observation.
         if method == 'euclidean':
-            raw_diffs = np.sqrt(np.diff(x, prepend=x[0])**2 + np.diff(y, prepend=y[0])**2)
+            raw_diffs = np.hypot(np.diff(x, prepend=np.nan), np.diff(y, prepend=np.nan))
         elif method == 'x':
-            raw_diffs = np.abs(np.diff(x, prepend=x[0]))
+            raw_diffs = np.abs(np.diff(x, prepend=np.nan))
         elif method == 'y':
-            raw_diffs = np.abs(np.diff(y, prepend=y[0]))
+            raw_diffs = np.abs(np.diff(y, prepend=np.nan))
         else:
             raise ValueError(f"Invalid method '{method}'")
 
         # For fixed-threshold mode: compare raw_diffs > threshold
         if mode == 'threshold':
-            if threshold is None:
-                raise ValueError("Fixed-threshold mode requires --threshold")
             mask = raw_diffs > threshold
 
         else:
@@ -208,14 +225,10 @@ def position_filter(infile: str,
                 delta = 1e-8
                 diffs = np.log(raw_diffs + delta)
             else:
-                diffs = raw_diffs.copy()
+                diffs = raw_diffs
 
-            # diffs_full already has length = n_frames since we used prepend in np.diff
-            diffs_full = diffs
-
-            # Detect outliers on diffs_full
             mask = detect_outliers(
-                diff_full=diffs_full,
+                diff_full=diffs,
                 stat_method=mode,
                 mad_threshold=mad_threshold,
                 iqr_multiplier=iqr_multiplier,
@@ -225,17 +238,17 @@ def position_filter(infile: str,
 
         # Set flagged X/Y pairs to NaN
         removed_count = int(mask.sum())
-        df.loc[mask, xcol] = pd.NA
-        df.loc[mask, ycol] = pd.NA
+        if removed_count:
+            df.loc[mask, [xcol, ycol]] = np.nan
         logging.info(f"    Removed {removed_count} outlier frames for '{part}'")
 
     # Ensure output directory exists
-    os.makedirs(Path(outfile).parent or '.', exist_ok=True)
+    Path(outfile).parent.mkdir(parents=True, exist_ok=True)
     logging.info(f"Saving cleaned data to {outfile}")
     df.to_csv(outfile, index=False)
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(
         description="Filter DLC data by positional change (fixed or robust methods)"
     )
@@ -247,8 +260,8 @@ def main():
     parser.add_argument('--output-dir', help="Directory to save batch output CSVs")
 
     parser.add_argument(
-        '--method', choices=['euclidean', 'x', 'y'], required=True,
-        help="Difference metric: euclidean, x, or y"
+        '--method', choices=['euclidean', 'x', 'y'], default='euclidean',
+        help="Difference metric: euclidean (default), x, or y"
     )
 
     # Outlier detection mode: threshold vs. robust vs. percentile
@@ -286,7 +299,7 @@ def main():
         help="Apply log(diffs + δ) before robust outlier detection (δ=1e-8)"
     )
 
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format='%(levelname)s: %(message)s')
 
     # Determine mode and validate parameters
@@ -297,43 +310,31 @@ def main():
     else:
         mode = args.stat_method
 
-    # Single-file vs. batch
+    try:
+        _validate_cutoff(mode, args.threshold, args.mad_threshold, args.iqr_multiplier,
+                         args.std_threshold, args.percentile)
+    except ValueError as error:
+        parser.error(str(error))
+
+    options = dict(
+        method=args.method, mode=mode, threshold=args.threshold,
+        mad_threshold=args.mad_threshold, iqr_multiplier=args.iqr_multiplier,
+        std_threshold=args.std_threshold, percentile=args.percentile,
+        log_transform=args.log_transform,
+    )
     if args.input:
         if not args.output:
             parser.error("--output is required when using --input")
-        position_filter(
-            infile=args.input,
-            outfile=args.output,
-            method=args.method,
-            mode=mode,
-            threshold=args.threshold,
-            mad_threshold=args.mad_threshold,
-            iqr_multiplier=args.iqr_multiplier,
-            std_threshold=args.std_threshold,
-            percentile=args.percentile,
-            log_transform=args.log_transform
-        )
+        position_filter(args.input, args.output, **options)
     else:
         if not args.output_dir:
             parser.error("--output-dir is required when using --input-dir")
-        os.makedirs(args.output_dir, exist_ok=True)
-        pattern = os.path.join(args.input_dir, "*.csv")
-        files = glob.glob(pattern)
-        logging.info(f"Found {len(files)} CSV(s) in {args.input_dir}")
-        for infile in sorted(files):
-            outfile = os.path.join(args.output_dir, Path(infile).name)
-            position_filter(
-                infile=infile,
-                outfile=outfile,
-                method=args.method,
-                mode=mode,
-                threshold=args.threshold,
-                mad_threshold=args.mad_threshold,
-                iqr_multiplier=args.iqr_multiplier,
-                std_threshold=args.std_threshold,
-                percentile=args.percentile,
-                log_transform=args.log_transform
-            )
+        files = sorted(Path(args.input_dir).glob("*.csv"))
+        if not files:
+            parser.error(f"No CSV files found in {args.input_dir}")
+        logging.info("Found %d CSV(s) in %s", len(files), args.input_dir)
+        for infile in files:
+            position_filter(infile, Path(args.output_dir) / infile.name, **options)
 
 
 if __name__ == "__main__":

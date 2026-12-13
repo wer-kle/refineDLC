@@ -147,3 +147,20 @@ def test_invalid_filter_arguments(options, capsys):
         main(["--input", "in.csv", "--output", "out.csv", *options])
     assert exc.value.code == 2
     assert "error:" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("batch", [True, False])
+@pytest.mark.parametrize("collision", ["input", "output"])
+def test_summary_cannot_overwrite_csv(tmp_path, landmarks, batch, collision):
+    source = tmp_path / "in" / "sample.csv"
+    target = tmp_path / "out" / "sample.csv"
+    source.parent.mkdir()
+    landmarks.to_csv(source, index=False)
+    args = (["--input-dir", str(source.parent), "--output-dir", str(target.parent)] if batch
+            else ["--input", str(source), "--output", str(target)])
+    summary = source if collision == "input" else target
+    with pytest.raises(SystemExit) as error:
+        main([*args, "--threshold", "0.6", "--summary-csv", str(summary)])
+    assert error.value.code == 2
+    assert not target.exists()
+    pd.testing.assert_frame_equal(pd.read_csv(source), landmarks)
