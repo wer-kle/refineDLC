@@ -30,9 +30,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
-import glob
 import logging
-import os
 from pathlib import Path
 import sys
 
@@ -64,7 +62,8 @@ def likelihood_filter(input_file: str, output_file: str,
                       percentile_per: dict[str, float] | None = None):
     """Mask coordinates using bodypart-specific rules before any global default."""
     logging.info("Loading data from %s", input_file)
-    data = pd.read_csv(input_file)
+    data = pd.read_csv(input_file, dtype={'frame': str})
+    Path(output_file).parent.mkdir(parents=True, exist_ok=True)
 
     likelihood_cols = [col for col in data.columns if col.endswith('_likelihood')]
     if not likelihood_cols:
@@ -103,7 +102,8 @@ def likelihood_filter(input_file: str, output_file: str,
                             'bodypart': base,
                             'value': cutoff if pct is not None else mask.mean() * 100})
 
-        # Apply filtering: set coords to NaN
+        if not mask.any():
+            continue
         for suffix in ['_x', '_y']:
             coord_col = f"{base}{suffix}"
             if coord_col in data.columns:
@@ -166,26 +166,31 @@ def main(argv=None):
         'summary': summary,
     }
 
+    summary_path = Path(args.summary_csv).resolve() if args.summary_csv else None
     if args.input:
         if not args.output:
             parser.error('--output is required with --input')
-        likelihood_filter(args.input, args.output, **options)
+        paths = [(Path(args.input), Path(args.output))]
     else:
         if not args.output_dir:
             parser.error('--output-dir is required with --input-dir')
-        os.makedirs(args.output_dir, exist_ok=True)
-        files = glob.glob(os.path.join(args.input_dir, '*.csv'))
-        if not files:
-            logging.error("No CSV files found in input directory %s.", args.input_dir)
-            sys.exit(1)
-        for f in files:
-            process_file(f, args.output_dir, **options)
+        paths = [(src, Path(args.output_dir) / src.name)
+                 for src in sorted(Path(args.input_dir).glob("*.csv"))]
+        if not paths:
+            parser.error(f"No CSV files found in {args.input_dir}")
+
+    # Check all paths before writing the first file in the batch.
+    if summary_path and any(path.resolve() == summary_path for pair in paths for path in pair):
+        parser.error('--summary-csv must be separate from the input and filtered CSVs')
+    for source, target in paths:
+        likelihood_filter(source, target, **options)
 
     # Write summary CSV if requested
     if args.summary_csv:
         if summary:
             df = pd.DataFrame(summary)
             wide = df.pivot(index='file', columns='bodypart', values='value').reset_index()
+            summary_path.parent.mkdir(parents=True, exist_ok=True)
             wide.to_csv(args.summary_csv, index=False)
             logging.info("Summary CSV saved to %s", args.summary_csv)
         else:
