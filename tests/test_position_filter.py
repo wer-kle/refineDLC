@@ -2,7 +2,7 @@ import pandas as pd
 import numpy as np
 import pytest
 from pathlib import Path
-from refinedlc.position_filter import position_filter
+from refinedlc.position_filter import main, position_filter
 
 def test_position_filter_euclidean(tmp_path: Path):
     """
@@ -96,3 +96,61 @@ def test_position_filter_y(tmp_path: Path):
         "part1_y": [20, np.nan, np.nan]
     })
     pd.testing.assert_frame_equal(result_df, expected_df, check_dtype=False)
+
+
+@pytest.mark.parametrize("mode", ["threshold", "mad", "iqr", "adj_iqr", "std", "percentile"])
+def test_constant_motion_preserves_first_frame(tmp_path, mode):
+    original = pd.DataFrame({"leg_x": range(15), "leg_y": 1, "leg_likelihood": 0.8})
+    source, target = tmp_path / "in.csv", tmp_path / "out.csv"
+    original.to_csv(source, index=False)
+    position_filter(source, target, mode=mode, threshold=1, percentile=50, log_transform=True)
+    pd.testing.assert_frame_equal(pd.read_csv(target), original, check_dtype=False)
+
+
+@pytest.mark.parametrize("xs", [[], [1], [1, np.nan, 5], [np.nan, np.nan]])
+def test_no_measurable_displacement(tmp_path, xs):
+    original = pd.DataFrame({"leg_x": xs, "leg_y": xs})
+    source, target = tmp_path / "in.csv", tmp_path / "out.csv"
+    original.to_csv(source, index=False)
+    position_filter(source, target, mode="mad")
+    pd.testing.assert_frame_equal(pd.read_csv(target), pd.read_csv(source))
+
+
+def test_percentile_uses_measured_displacements_only(tmp_path):
+    # Displacements of 4, 5 and 10 give a median of 5. Including zero would
+    # lower this to 4.5 and incorrectly mask the third observation.
+    source, target = tmp_path / "in.csv", tmp_path / "out.csv"
+    df = pd.DataFrame({"leg_x": [0, 4, 9, 19], "leg_y": 2, "leg_likelihood": 0.9})
+    df.to_csv(source, index=False)
+    position_filter(source, target, mode="percentile", percentile=50)
+    df.loc[3, ["leg_x", "leg_y"]] = np.nan
+    pd.testing.assert_frame_equal(pd.read_csv(target), df)
+
+
+@pytest.mark.parametrize("mode", ["mad", "iqr", "adj_iqr", "std"])
+def test_robust_cutoffs_reject_a_large_jump(tmp_path, mode):
+    source, target = tmp_path / "in.csv", tmp_path / "out.csv"
+    df = pd.DataFrame({"leg_x": [*range(20), 100, 101], "leg_y": 2})
+    df.to_csv(source, index=False)
+    position_filter(source, target, mode=mode)
+    df.loc[20] = np.nan
+    pd.testing.assert_frame_equal(pd.read_csv(target), df, check_dtype=False)
+
+
+@pytest.mark.parametrize("options", [
+    ["--threshold", "-1"], ["--percentile", "101"],
+    ["--stat-method", "iqr", "--iqr-multiplier", "nan"],
+    ["--stat-method", "mad", "--mad-threshold", "inf"],
+])
+def test_invalid_cli_cutoffs(tmp_path, options):
+    with pytest.raises(SystemExit) as error:
+        main(["--input", "in.csv", "--output", str(tmp_path / "out.csv"), *options])
+    assert error.value.code == 2
+
+
+def test_adjusted_iqr_with_only_one_observed_step(tmp_path):
+    source, target = tmp_path / "in.csv", tmp_path / "out.csv"
+    df = pd.DataFrame({"leg_x": [1, 2, np.nan, 6], "leg_y": 3})
+    df.to_csv(source, index=False)
+    position_filter(source, target, mode="adj_iqr")
+    pd.testing.assert_frame_equal(pd.read_csv(target), df)
