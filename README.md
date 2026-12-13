@@ -7,13 +7,14 @@
 ## Overview
 
 **refineDLC** is a modular, command-line toolkit for post‑processing DeepLabCut (DLC) coordinate outputs.
-It comprises five standalone Python scripts—each supporting single-file and batch-directory modes:
+It includes six standalone scripts. Each accepts a single CSV or a directory of CSVs.
 
 - `clean_coordinates.py`
 - `likelihood_filter.py`
 - `position_filter.py`
 - `interpolate.py`
 - `plot_trajectories.py`
+- `plot_displacements.py`
 
 The toolkit standardizes cleaning, filtering, outlier removal, interpolation, and visualization of trajectories to improve reproducibility and interpretability of DLC-derived kinematic data.
 
@@ -24,7 +25,7 @@ The toolkit standardizes cleaning, filtering, outlier removal, interpolation, an
 - Positional outlier filtering via fixed thresholds or robust statistics
 - Gap filling with linear or spline interpolation (bounded by user-defined maximum gap)
 - Publication-ready trajectory and displacement plots
-- Optional summary CSV for auditability (records applied cutoffs per file and bodypart)
+- Optional likelihood summary with percentile cutoffs or percentages of frames masked for each bodypart and file
 
 ---
 
@@ -51,6 +52,9 @@ The toolkit standardizes cleaning, filtering, outlier removal, interpolation, an
 - numpy
 - scipy
 - matplotlib
+- statsmodels (for skew-adjusted IQR)
+
+After installing the requirements, run `python -m pytest -q` from the repository root to check the pipeline on synthetic data.
 
 ---
 
@@ -68,13 +72,16 @@ refineDLC/
 │   ├── likelihood_filter.py
 │   ├── position_filter.py
 │   ├── interpolate.py
-│   └── plot_trajectories.py
+│   ├── plot_trajectories.py
+│   └── plot_displacements.py
 └── tests/
     ├── test_clean_coordinates.py
     ├── test_likelihood_filter.py
     ├── test_position_filter.py
     ├── test_interpolate.py
-    └── test_plot_trajectories.py
+    ├── test_plot_trajectories.py
+    ├── test_plot_displacements.py
+    └── test_pipeline.py
 ```
 
 ---
@@ -93,6 +100,8 @@ or directly:
 python refinedlc/<script_name>.py [OPTIONS]
 ```
 
+Installing with `python -m pip install -e .` also provides the commands `refinedlc-clean`, `refinedlc-likelihood`, `refinedlc-position`, `refinedlc-interpolate`, `refinedlc-plot-trajectories` and `refinedlc-plot-displacements`.
+
 ### Input Modes (mutually exclusive)
 
 - `--input <FILE.csv>` : process a single CSV  
@@ -100,8 +109,11 @@ python refinedlc/<script_name>.py [OPTIONS]
 
 ### Output Targets
 
-- With `--input` → `--output <FILE.csv>`  
-- With `--input-dir` → `--output-dir <DIR>`  
+- For the four processing steps, use `--output <FILE.csv>` with `--input` and `--output-dir <DIR>` with `--input-dir`.
+- Both plotting commands write PNGs to `--output-dir` in either mode.
+- Use separate directories for raw files and each processing step. Save summaries outside the input directories so they are never processed as tracks.
+
+Frame identifiers are preserved in the `frame` column when present. The filters, gap lengths and plots use the order of rows in the input CSV. They assume a constant time step between adjacent rows and do not reconstruct frames removed during cleaning.
 
 ---
 
@@ -109,16 +121,17 @@ python refinedlc/<script_name>.py [OPTIONS]
 
 ### 1. clean_coordinates.py
 
-Pre-clean DLC outputs:
+Use a standard single-animal DeepLabCut CSV with three header rows (`scorer`, `bodyparts`, `coords`) or a flat CSV with columns such as `knee1_x`, `knee1_y` and `knee1_likelihood`. The cleaner writes a single header row. For multi-animal exports, separate the individuals before cleaning.
 
-- Invert Y-values (optional, if image origin at top-left)
-- Remove rows of all zeros
-- Exclude specified landmarks
+- By default, multiply y coordinates by −1. Use `--no-invert-y` to keep the original values.
+- Remove frames only when all x and y coordinates are zero within a tolerance of 1e-9. Missing values do not count as zeros.
+- Exclude landmarks by exact name after checking for zero frames. For example, excluding `leg` leaves `leg_tip` intact.
 
 **Core options:**
 - `--input/--input-dir`
 - `--output/--output-dir`
 - `--exclude "bp1,bp2,..."`
+- `--no-invert-y`
 
 ---
 
@@ -167,34 +180,24 @@ Mask the x and y coordinates only when the likelihood falls below the cutoff. Ke
 
 ### 3. position_filter.py
 
-Remove positional outliers using either fixed thresholds or robust statistics.
+Calculate displacement between adjacent rows for each bodypart using `--method euclidean` (default), `x` or `y`. Mask both coordinates of the later row when the displacement is flagged. The first row has no incoming displacement and is excluded from the cutoff calculation.
 
-**Approaches:**
-- Fixed displacement threshold: `--threshold <PX>`  
-- Robust statistics: `--stat-method mad` or `--stat-method iqr`
+Choose one filtering rule.
 
-**Core options:**
-- `--input/--input-dir`
-- `--output/--output-dir`
-- `--method euclidean` (default)  
-- `--threshold <PX>` (for fixed-threshold mode)  
-- `--stat-method mad|iqr` (for robust mode)
+- `--threshold <PX>` masks values above a fixed displacement in pixels.
+- `--stat-method mad|iqr|adj_iqr|std` flags outliers on either side of the distribution using modified z-scores, IQR fences, skew-adjusted IQR fences or standard z-scores. The optional `--log-transform` applies the rule to log(displacement + 1e-8).
+- `--percentile <N>` masks displacements above the Nth percentile for each bodypart.
 
 ---
 
 ### 4. interpolate.py
 
-Fill NaN gaps up to `--max-gap` frames.
+Fill a gap only if it has an observation on **both sides** and its entire length is at most `--max-gap` rows. Longer gaps and gaps at the beginning or end remain empty. Each coordinate is handled separately. Likelihood values are preserved.
 
-**Methods:**
-- `--method linear`
-- `--method cubic` (spline-based)
-
-**Core options:**
-- `--input/--input-dir`
-- `--output/--output-dir`
-- `--method linear|cubic`
-- `--max-gap <INT>`
+- `--max-gap <INT>` defaults to 5. Use 0 to disable filling. The original spelling `--max_gap` also works.
+- `--method linear|zero|slinear|cubic|spline` defaults to linear. Cubic and spline interpolation fall back to linear if fewer than four observations are available.
+- `--bodyparts left_knee poll` limits interpolation to named landmarks. Comma-separated lists also work.
+- `--displacement-threshold <PX>` rejects newly interpolated coordinates adjacent to a jump above the limit and preserves measurements from the input.
 
 ---
 
@@ -204,12 +207,22 @@ Generate displacement-over-time plots and/or 2D XY trajectory plots for specifie
 
 **Core options:**
 - `--input/--input-dir`
-- `--bodyparts "bp1,bp2,..."`  
+- `--bodyparts "bp1,bp2,..."` or `--bodyparts all`
 - `--output-dir <DIR>` (required)
 - `--color <str>` (default: `"blue"`)
 - `--plot-displacement`
 - `--plot-trajectory`  
   *(if neither flag is provided, both are generated)*
+
+---
+
+### 6. plot_displacements.py
+
+Overlay frame-to-frame displacements for several landmarks. Specify `--bodyparts "bp1,bp2,..."` and `--output-dir <DIR>`. Use `--per-bodypart` for separate plots.
+
+- `--min-likelihood <VAL>` masks low-confidence coordinates before calculating differences when likelihood scores are present.
+- `--moving-average <N>` places each complete trailing window at its final frame. Smoothing resumes once the window no longer contains a missing value.
+- `--cumulative` adds the running sum of the original step lengths in pixels on a second axis. Missing steps leave breaks in the curve and contribute no distance.
 
 ---
 
@@ -268,6 +281,14 @@ python refinedlc/plot_trajectories.py --input interp.csv --bodyparts withers,sti
 
 # Batch mode, displacement only, custom color
 python refinedlc/plot_trajectories.py --input-dir interp_csvs/ --bodyparts withers,stifle --plot-displacement --color magenta --output-dir plots/
+```
+
+---
+
+### Displacement overlay
+
+```bash
+python refinedlc/plot_displacements.py --input interp.csv --bodyparts withers,stifle --moving-average 5 --cumulative --output-dir plots/
 ```
 
 ---
