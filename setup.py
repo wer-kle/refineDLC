@@ -15,7 +15,7 @@ setup(
     entry_points={
         'console_scripts': [
             'refinedlc-clean=refindlc.clean_coordinates:main',
-            'refinedlc-likelihood=refindlc.likelihood_filter:main',
+            'refinedlc-likelihood=refinedlc.likelihood_filter:main',
             'refinedlc-position=refindlc.position_filter:main',
             'refinedlc-interpolate=refindlc.interpolate:main'
         ]
