@@ -62,7 +62,7 @@ refineDLC/
 ├── setup.py
 ├── requirements.txt
 ├── LICENSE
-├── refineDLC/
+├── refinedlc/
 │   ├── __init__.py
 │   ├── clean_coordinates.py
 │   ├── likelihood_filter.py
@@ -84,13 +84,13 @@ refineDLC/
 All scripts can be invoked via:
 
 ```bash
-python -m refineDLC.<script_name> [OPTIONS]
+python -m refinedlc.<script_name> [OPTIONS]
 ```
 
 or directly:
 
 ```bash
-python refineDLC/<script_name>.py [OPTIONS]
+python refinedlc/<script_name>.py [OPTIONS]
 ```
 
 ### Input Modes (mutually exclusive)
@@ -124,15 +124,15 @@ Pre-clean DLC outputs:
 
 ### 2. likelihood_filter.py
 
-Mask coordinates based on DLC per-frame likelihoods. Supports multiple filtering strategies:
+Mask the x and y coordinates only when the likelihood falls below the cutoff. Keep all original likelihood scores.
 
 - **Global threshold**  
   `--threshold <VAL>` (0.0–1.0)  
-  → All bodyparts with likelihood below `<VAL>` are masked.
+  → Use the same likelihood cutoff for all bodyparts.
 
 - **Global percentile**  
   `--percentile <N>` (0–100)  
-  → The lowest `N%` of likelihood values **per bodypart** are masked.
+  → Compute the Nth percentile of each bodypart’s likelihoods separately for each file.
 
 - **Per-bodypart thresholds (override global)**  
   `--threshold-per BODYPART=VAL` (repeatable)  
@@ -146,13 +146,14 @@ Mask coordinates based on DLC per-frame likelihoods. Supports multiple filtering
   `--summary-csv <FILE>`  
   → Writes a wide-format CSV summarizing the *applied* criteria per bodypart and file.  
   • With `--percentile`/`--percentile-per`: records the **computed threshold value** (per bodypart).  
-  • With `--threshold`/`--threshold-per`: records the **% frames removed** (per bodypart).
+  • With `--threshold`/`--threshold-per`: records the **percentage of frames below the threshold** (per bodypart).
 
 **Notes & precedence:**
 
-- Per-bodypart flags override global settings.  
-- If both a threshold and a percentile are provided for the **same** bodypart, the tool prefers the **threshold** and logs a warning.  
-- This flexibility lets you enforce stricter filtering on sensitive landmarks (e.g., hooves, nostrils) while relaxing criteria on more stable ones (e.g., withers, midback).
+- Use the exact name before `_likelihood` in the CSV header. For example, `knee1_likelihood` corresponds to `knee1`.
+- If a named bodypart is missing from a file, the script logs a warning and skips that bodypart for that file.
+- Each per-bodypart setting overrides either global option. Without a global option, only named bodyparts are filtered and included in the summary.
+- If both per-bodypart options target the same name, `--threshold-per` takes precedence and the script logs a warning.
 
 **Core options:**
 - `--input/--input-dir`
@@ -217,47 +218,56 @@ Generate displacement-over-time plots and/or 2D XY trajectory plots for specifie
 ### Full pipeline on single files
 
 ```bash
-python refineDLC/clean_coordinates.py --input raw.csv --output cleaned.csv --exclude "nose,tail"
-python refineDLC/likelihood_filter.py --input cleaned.csv --output lik.csv --threshold 0.6 --summary-csv lik_summary.csv
-python refineDLC/position_filter.py --input lik.csv --output pos.csv --method euclidean --threshold 30
-python refineDLC/interpolate.py --input pos.csv --output interp.csv --method cubic --max-gap 5
+python refinedlc/clean_coordinates.py --input raw.csv --output cleaned.csv --exclude "nose,tail"
+python refinedlc/likelihood_filter.py --input cleaned.csv --output lik.csv --threshold 0.6 --summary-csv lik_summary.csv
+python refinedlc/position_filter.py --input lik.csv --output pos.csv --method euclidean --threshold 30
+python refinedlc/interpolate.py --input pos.csv --output interp.csv --method cubic --max-gap 5
 ```
 
 ### Batch pipeline
 
 ```bash
-python refineDLC/clean_coordinates.py --input-dir raw_csvs/ --output-dir cleaned_csvs/ --exclude "elbow,knee"
-python refineDLC/likelihood_filter.py --input-dir cleaned_csvs/ --output-dir lik_csvs/ --threshold 0.6 --summary-csv lik_summary.csv
-python refineDLC/position_filter.py --input-dir lik_csvs/ --output-dir pos_csvs/ --method euclidean --stat-method mad
-python refineDLC/interpolate.py --input-dir pos_csvs/ --output-dir interp_csvs/ --method linear --max-gap 3
+python refinedlc/clean_coordinates.py --input-dir raw_csvs/ --output-dir cleaned_csvs/ --exclude "elbow,knee"
+python refinedlc/likelihood_filter.py --input-dir cleaned_csvs/ --output-dir lik_csvs/ --threshold 0.6 --summary-csv lik_summary.csv
+python refinedlc/position_filter.py --input-dir lik_csvs/ --output-dir pos_csvs/ --method euclidean --stat-method mad
+python refinedlc/interpolate.py --input-dir pos_csvs/ --output-dir interp_csvs/ --method linear --max-gap 3
 ```
 
 ### Percentile-based filtering
 
 ```bash
-python refineDLC/likelihood_filter.py --input cleaned.csv --output filtered.csv --percentile 10 --summary-csv lik_summary.csv
+python refinedlc/likelihood_filter.py --input cleaned.csv --output filtered.csv --percentile 10 --summary-csv lik_summary.csv
 ```
 
 ### Per-bodypart thresholds
 
 ```bash
-python refineDLC/likelihood_filter.py --input cleaned.csv --output filtered.csv   --threshold-per knee1=0.85 --threshold-per nostril=0.60 --summary-csv lik_summary.csv
+python refinedlc/likelihood_filter.py --input cleaned.csv --output filtered.csv --threshold-per knee1=0.85 --threshold-per nostril=0.60 --summary-csv lik_summary.csv
 ```
 
 ### Per-bodypart percentiles (with global default)
 
 ```bash
-python refineDLC/likelihood_filter.py --input-dir cleaned_csvs/ --output-dir filtered_csvs   --percentile 5 --percentile-per withers=10 --percentile-per poll=2 --summary-csv lik_summary.csv
+python refinedlc/likelihood_filter.py --input-dir cleaned_csvs/ --output-dir filtered_csvs/ --percentile 5 --percentile-per withers=10 --percentile-per poll=2 --summary-csv lik_summary.csv
+```
+
+### Combining per-bodypart rules
+
+Use a fixed cutoff of 0.85 for `knee1`, the 10th percentile for `withers` and a fixed cutoff of 0.60 for all other bodyparts.
+
+```bash
+python refinedlc/likelihood_filter.py --input cleaned.csv --output filtered.csv \
+  --threshold 0.60 --threshold-per knee1=0.85 --percentile-per withers=10
 ```
 
 ### Trajectory plotting
 
 ```bash
 # Single file, both displacement and trajectory
-python refineDLC/plot_trajectories.py --input interp.csv --bodyparts withers,stifle --output-dir plots/
+python refinedlc/plot_trajectories.py --input interp.csv --bodyparts withers,stifle --output-dir plots/
 
 # Batch mode, displacement only, custom color
-python refineDLC/plot_trajectories.py --input-dir interp_csvs/ --bodyparts withers,stifle --plot-displacement --color magenta --output-dir plots/
+python refinedlc/plot_trajectories.py --input-dir interp_csvs/ --bodyparts withers,stifle --plot-displacement --color magenta --output-dir plots/
 ```
 
 ---
